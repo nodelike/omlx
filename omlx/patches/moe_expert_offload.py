@@ -1018,6 +1018,9 @@ def _iter_switch_glus(model):
     yield from walk(None, None, model, "")
 
 
+_QWEN35_PREFIX_TYPES = ("qwen3_5_moe", "qwen4_moe")
+
+
 def _qwen35_checkpoint_prefix(store, path):
     # Qwen's loader adds language_model. to text-only checkpoint keys.
     if path.startswith("language_model.model.layers.") and not store.has(
@@ -1164,7 +1167,9 @@ def apply_moe_expert_offload(
             logger.info("moe expert offload: keeping MTP head resident: %s", path)
             continue
         checkpoint_path = (
-            _qwen35_checkpoint_prefix(store, path) if kind == "qwen3_5_moe" else path
+            _qwen35_checkpoint_prefix(store, path)
+            if kind in _QWEN35_PREFIX_TYPES
+            else path
         )
         view, reason = _resolve_store_view(glu, store, checkpoint_path)
         if view is None:
@@ -1263,7 +1268,7 @@ def estimate_offload_admission_bytes(
                 return full_size
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "inkling2_loop"):
+            if kind in (*_QWEN35_PREFIX_TYPES, "inkling2_loop"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:

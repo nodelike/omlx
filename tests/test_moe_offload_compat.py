@@ -1,14 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offload visibility and validation share checkpoint eligibility."""
 
+import importlib
 import json
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
+import mlx_vlm.utils as vlm_utils
 import pytest
 from fastapi import HTTPException
+from mlx.utils import tree_flatten
 
+from omlx.engine.vlm import _force_qwen4_exp_sanitize_on_load
+from omlx.model_settings import ModelSettings
+from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
+from omlx.patches.moe_expert_offload import (
+    apply_moe_expert_offload,
+    estimate_offload_admission_bytes,
+)
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
+from omlx.utils.model_loading import maybe_apply_pre_load_patches
 
 
 def _checkpoint(path, kind="qwen4_exp", per_expert=False):
@@ -76,6 +88,7 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
     "kind,per_expert",
     [
         ("qwen4_exp", False),
+        ("qwen4_moe", False),
         ("qwen3_5_moe", False),
         ("gemma4", False),
         ("olmoe", False),
@@ -463,5 +476,106 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, flat):
     )
     mx.save_safetensors(str(checkpoint), weights)
     assert moe_offload_compatibility(tmp_path)[0] is False
+    full = checkpoint.stat().st_size
+    assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_qwen4_moe_loader_paths_match_offload_admission(monkeypatch, tmp_path, flat):
+    from test_mlx_vlm_qwen4_exp_compat import _mlx_lm_layout
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    monkeypatch.setattr(language, "_MTP_RUNTIME", language.Qwen4ExpMTPRuntime())
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
+
+    mx.random.seed(0)
+    text = qwen4.TextConfig(
+        model_type="qwen4_moe_text",
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=32,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=3,
+        num_experts=16,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        rms_norm_eps=1e-6,
+        vocab_size=128,
+        max_position_embeddings=128,
+        hc_count=2,
+        hc_lowrank=32,
+        layer_types=["linear_attention", "full_attention"],
+        indexer_head_dim=32,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [2, 1, 1],
+            "rope_theta": 10_000,
+            "partial_rotary_factor": 1.0,
+        },
+    )
+    model = qwen4.Model(
+        qwen4.ModelConfig(
+            text_config=text,
+            vision_config=None,
+            model_type="qwen4_moe",
+            vocab_size=128,
+        )
+    )
+    nn.quantize(
+        model,
+        group_size=32,
+        bits=4,
+        class_predicate=lambda path, m: hasattr(m, "to_quantized")
+        and "hyper_connection" not in path
+        and m.weight.shape[-1] % 32 == 0,
+    )
+    params = dict(tree_flatten(model.parameters()))
+    expert_bytes = sum(v.nbytes for k, v in params.items() if ".switch_mlp." in k)
+    weights = _mlx_lm_layout(model, params) if flat else params
+
+    raw = {
+        "model_type": "qwen4_moe",
+        "text_config": vars(text),
+        "quantization": {"group_size": 32, "bits": 4},
+        "vocab_size": 128,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    checkpoint = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(checkpoint), weights, metadata={"format": "mlx"})
+
+    maybe_apply_pre_load_patches(
+        str(tmp_path), ModelSettings(moe_expert_offload_enabled=True), for_vlm=True
+    )
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    with _force_qwen4_exp_sanitize_on_load(tmp_path):
+        loaded = vlm_utils.load_model(tmp_path, lazy=True, strict=True)
+    inputs = mx.array([[1, 2, 3]])
+    expected = loaded.language_model(inputs).logits
+    mx.eval(expected)
+    assert apply_moe_expert_offload(loaded, tmp_path, 0.25) == 2
+    actual = loaded.language_model(inputs).logits
+    mx.eval(actual)
+    assert mx.array_equal(expected, actual).item()
+    full = checkpoint.stat().st_size
+    assert (
+        estimate_offload_admission_bytes(tmp_path, full, 0.25)
+        == full - expert_bytes // 2
+    )
+
+    weights.pop(
+        next(k for k in weights if "layers.1.mlp.switch_mlp.gate_proj.weight" in k)
+    )
+    mx.save_safetensors(str(checkpoint), weights, metadata={"format": "mlx"})
+    ok, reason = moe_offload_compatibility(tmp_path)
+    assert ok is False and "switch_mlp.gate_proj.weight" in reason
     full = checkpoint.stat().st_size
     assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full

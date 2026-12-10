@@ -70,7 +70,11 @@ def _inspect(path, signature):
             return False, f"Could not read the expert layout: {error}"
         return False, "The checkpoint has no offloadable routed experts."
 
-    from .moe_expert_offload import CheckpointExpertStore, _qwen35_checkpoint_prefix
+    from .moe_expert_offload import (
+        _QWEN35_PREFIX_TYPES,
+        CheckpointExpertStore,
+        _qwen35_checkpoint_prefix,
+    )
 
     text = raw.get("text_config", raw)
     if kind == "bailing_hybrid":
@@ -136,7 +140,7 @@ def _inspect(path, signature):
         else:
             parent = f"language_model.model.layers.{layer}.experts"
             prefix = parent + ".switch_glu"
-        if kind in ("qwen3_5_moe", "minicpmv4_7"):
+        if kind in (*_QWEN35_PREFIX_TYPES, "minicpmv4_7"):
             prefix = _qwen35_checkpoint_prefix(store, prefix)
         projs = (
             (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
@@ -151,7 +155,7 @@ def _inspect(path, signature):
         if kind in (
             "deepseek_v4",
             "glm5_next",
-            "qwen3_5_moe",
+            *_QWEN35_PREFIX_TYPES,
             "minicpmv4_7",
             "inkling2_loop",
             "bailing_hybrid",
