@@ -984,6 +984,17 @@ def maybe_apply_pre_load_patches(
                 model_name,
             )
 
+    if for_vlm and model_type == "llava":
+        from ..patches.mlx_vlm_llava_compat import (
+            apply_mlx_vlm_llava_compat_patch,
+        )
+
+        if apply_mlx_vlm_llava_compat_patch():
+            logger.info(
+                "LLaVA mlx-vlm compatibility patch applied for %s",
+                model_name,
+            )
+
     if for_vlm and model_type in ("inkling", "inkling_mm_model"):
         from ..patches.mlx_vlm_inkling_compat import (
             apply_mlx_vlm_inkling_compat_patch,
